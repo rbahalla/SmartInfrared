@@ -1,0 +1,68 @@
+name: Publish update hash
+
+# Runs when a release tag (v1.2.10.8, ...) is pushed - including "Create release" on the website.
+# It can also be run by hand from the Actions tab for an existing tag.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to publish the hash for, e.g. v1.2.10.8'
+        required: true
+
+permissions:
+  contents: write            # to commit Version.txt on main
+
+concurrency:
+  group: publish-hash        # one run at a time
+  cancel-in-progress: false
+
+jobs:
+  hash:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Download the tag zip, check it, compute SHA-256
+        id: zip
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          # The exact file the in-app updater downloads.
+          curl -fsSL --retry 5 --retry-delay 10 -o release.zip \
+            "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.zip"
+          unzip -Z1 release.zip > files.txt
+          grep -q '/SmartInfraredSystem.exe$' files.txt || { echo "::error::${TAG} has no SmartInfraredSystem.exe"; exit 1; }
+          if grep -q '/appsettings.Production.json$' files.txt; then
+            echo "::error::${TAG} contains appsettings.Production.json (DB password) - not publishing"; exit 1
+          fi
+          ZIP_VERSION=$(unzip -p release.zip '*/Version.txt' | head -n1 | tr -d '\r[:space:]')
+          [ "$ZIP_VERSION" = "$VERSION" ] || { echo "::error::Version.txt in ${TAG} says '${ZIP_VERSION}'"; exit 1; }
+          HASH=$(sha256sum release.zip | cut -d' ' -f1 | tr 'a-f' 'A-F')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+          echo "SHA-256 of ${TAG}.zip: $HASH"
+
+      - name: Write the hash as line 2 of Version.txt on main
+        env:
+          VERSION: ${{ steps.zip.outputs.version }}
+          HASH: ${{ steps.zip.outputs.hash }}
+        run: |
+          set -euo pipefail
+          MAIN_VERSION=$(head -n1 Version.txt | tr -d '\r[:space:]')
+          if [ "$MAIN_VERSION" != "$VERSION" ]; then
+            echo "::warning::main is at '${MAIN_VERSION}', not ${VERSION} - not writing the hash"; exit 0
+          fi
+          printf '%s\n%s' "$VERSION" "$HASH" > Version.txt
+          if git diff --quiet -- Version.txt; then echo "Hash already published."; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "v${VERSION} SHA-256" -- Version.txt
+          git pull --rebase origin main   # in case the release script pushed the same hash meanwhile
+          git push origin HEAD:main
